@@ -9,6 +9,7 @@
 ;;
 ;; - Builds cache before magit-submodule-list-refresh runs
 ;; - Wraps each magit-repolist-column-* with a cache-first :around advice
+;; - Also accelerates magit-insert-modules-overview in the status buffer
 
 ;;; Code:
 
@@ -19,27 +20,56 @@
   "Cache for submodule data.
 Key: absolute path string.  Value: hash table parsed from JSON output.")
 
-(defun magit-submodule-cache--script (abspath)
-  "Return a bash script that collects git data for ABSPATH and prints JSON."
-  (concat
-   "cd " (shell-quote-argument (directory-file-name abspath)) "\n"
-   "V=$(git describe --tags --dirty 2>/dev/null || git log -1 --format='%cd-g%h' --date=format:%Y%m%d 2>/dev/null)\n"
-   "B=$(git symbolic-ref --short HEAD 2>/dev/null)\n"
-   ;; If upstream/push is not configured, git exits non-zero with no stdout,
-   ;; leaving UA/UB/PA/PB unset.  The ${:-0} expansions below catch that case.
-   "read -r UA UB < <(git rev-list --count --left-right HEAD...@{upstream} 2>/dev/null || printf '0 0')\n"
-   "read -r PA PB < <(git rev-list --count --left-right HEAD...@{push} 2>/dev/null || printf '0 0')\n"
-   "BR=$(git branch 2>/dev/null | wc -l | tr -d ' ')\n"
-   "ST=$(git stash list 2>/dev/null | wc -l | tr -d ' ')\n"
-   "jq -Mn"
-   " --arg v \"$V\" --arg b \"$B\""
-   " --argjson ua ${UA:-0} --argjson ub ${UB:-0}"
-   " --argjson pa ${PA:-0} --argjson pb ${PB:-0}"
-   " --argjson br ${BR:-0} --argjson st ${ST:-0}"
-   " '{version:$v,branch:$b,upstream:{ahead:$ua,behind:$ub},push:{ahead:$pa,behind:$pb},branches:$br,stashes:$st}'"))
+(defconst magit-submodule-cache--field-defs
+  '((version
+     :init "V=$(git describe --tags --dirty 2>/dev/null || git log -1 --format='%cd-g%h' --date=format:%Y%m%d 2>/dev/null)"
+     :jq-arg "--arg v \"$V\""
+     :jq-expr "version:$v")
+    (describe
+     :init "D=$(git describe --tags 2>/dev/null)"
+     :jq-arg "--arg d \"$D\""
+     :jq-expr "describe:(if $d==\"\" then null else $d end)")
+    (branch
+     :init "B=$(git symbolic-ref --short HEAD 2>/dev/null)"
+     :jq-arg "--arg b \"$B\""
+     :jq-expr "branch:(if $b==\"\" then null else $b end)")
+    (upstream
+     :init "read -r UA UB < <(git rev-list --count --left-right HEAD...@{upstream} 2>/dev/null || printf '0 0')"
+     :jq-arg "--argjson ua ${UA:-0} --argjson ub ${UB:-0}"
+     :jq-expr "upstream:{ahead:$ua,behind:$ub}")
+    (push
+     :init "read -r PA PB < <(git rev-list --count --left-right HEAD...@{push} 2>/dev/null || printf '0 0')"
+     :jq-arg "--argjson pa ${PA:-0} --argjson pb ${PB:-0}"
+     :jq-expr "push:{ahead:$pa,behind:$pb}")
+    (branches
+     :init "BR=$(git branch 2>/dev/null | wc -l | tr -d ' ')"
+     :jq-arg "--argjson br ${BR:-0}"
+     :jq-expr "branches:$br")
+    (stashes
+     :init "ST=$(git stash list 2>/dev/null | wc -l | tr -d ' ')"
+     :jq-arg "--argjson st ${ST:-0}"
+     :jq-expr "stashes:$st"))
+  "Field definitions for submodule cache scripts.
+Each entry: (SYMBOL :init BASH-SNIPPET :jq-arg JQ-ARG-STR :jq-expr JQ-EXPR-STR).")
 
-(defun magit-submodule-cache--build ()
+(defun magit-submodule-cache--script (abspath &optional fields)
+  "Return a bash script that collects git data for ABSPATH and prints JSON.
+If FIELDS is non-nil, collect only those field symbols."
+  (let* ((defs (if fields
+                   (cl-remove-if-not (lambda (d) (memq (car d) fields))
+                                     magit-submodule-cache--field-defs)
+                 magit-submodule-cache--field-defs))
+         (inits   (mapconcat (lambda (d) (plist-get (cdr d) :init))    defs "\n"))
+         (jq-args (mapconcat (lambda (d) (plist-get (cdr d) :jq-arg))  defs " "))
+         (jq-expr (mapconcat (lambda (d) (plist-get (cdr d) :jq-expr)) defs ",")))
+    (concat
+     "cd " (shell-quote-argument (directory-file-name abspath)) "\n"
+     inits "\n"
+     "jq -Mn " jq-args " '{" jq-expr "}'")))
+
+(defun magit-submodule-cache--build (&optional fields)
   "Collect data for all submodules in parallel.
+If FIELDS is non-nil, collect only those field symbols.
 Store results in `magit-submodule-cache--table'."
   (clrhash magit-submodule-cache--table)
   (let* ((base (magit-toplevel))
@@ -54,7 +84,7 @@ Store results in `magit-submodule-cache--table'."
           (make-process
            :name "magit-submodule-cache"
            :buffer buf
-           :command (list "bash" "-c" (magit-submodule-cache--script abspath))
+           :command (list "bash" "-c" (magit-submodule-cache--script abspath fields))
            :sentinel (let ((path abspath))
                        (lambda (proc _)
                          (unless (process-live-p proc)
@@ -93,32 +123,23 @@ SPEC is passed as-is to that function."
   (funcall orig-fn))
 
 (defun magit-submodule-cache--around-version (orig-fn arg)
-  "Return version from cache, or fall back to ORIG-FN ARG."
-  (if-let* ((data (gethash default-directory magit-submodule-cache--table))
-            (v (gethash "version" data))
-            ((not (string-empty-p v))))
-      (save-match-data
-        (when (string-match magit-repolist-column-version-regexp v)
-          (magit--put-face (match-beginning 0) (match-end 0) 'shadow v)
-          (when (match-end 2)
-            (magit--put-face (match-beginning 2) (match-end 2) 'bold v))
-          (when (match-end 4)
-            (magit--put-face (or (match-beginning 3) (match-beginning 4))
-                             (match-end 4) 'error v)))
-        (cond ((not v) nil)
-              ((string-match "\\`[0-9]" v) (concat " " v))
-              ((string-match "\\`[^0-9]+" v)
-               (magit--put-face 0 (match-end 0) 'shadow v)
-               v)))
-    (funcall orig-fn arg)))
+  "Call ORIG-FN ARG with git call replaced by cache lookup where possible."
+  (let ((real-git-string (symbol-function 'magit-git-string)))
+    (cl-letf (((symbol-function 'magit-git-string)
+               (lambda (cmd &rest args)
+                 (or (and (equal cmd "describe") (equal args '("--tags" "--dirty"))
+                          (magit-submodule-cache--get "version"))
+                     (apply real-git-string cmd args)))))
+      (funcall orig-fn arg))))
 
 (defun magit-submodule-cache--around-branch (orig-fn arg)
-  "Return branch from cache, or fall back to ORIG-FN ARG."
-  (if-let ((branch (magit-submodule-cache--get "branch")))
-      (if (member branch magit-main-branch-names)
-          (magit--propertize-face branch 'shadow)
-        branch)
-    (funcall orig-fn arg)))
+  "Call ORIG-FN ARG with git call replaced by cache lookup where possible."
+  (let ((real-get-branch (symbol-function 'magit-get-current-branch)))
+    (cl-letf (((symbol-function 'magit-get-current-branch)
+               (lambda ()
+                 (or (magit-submodule-cache--get "branch")
+                     (funcall real-get-branch)))))
+      (funcall orig-fn arg))))
 
 (defun magit-submodule-cache--around-unpulled-upstream (orig-fn spec)
   "Return upstream unpulled count from cache with SPEC.
@@ -157,6 +178,22 @@ Fall back to ORIG-FN SPEC if no cache entry exists."
       (magit-repolist-insert-count n spec)
     (funcall orig-fn spec)))
 
+(defun magit-submodule-cache--around-insert-modules-overview (orig-fn &optional section)
+  "Build cache, then call ORIG-FN SECTION with git call replaced by cache lookup."
+  (magit-submodule-cache--build '(branch describe))
+  (let ((real-git-string (symbol-function 'magit-git-string))
+        (real-get-branch (symbol-function 'magit-get-current-branch)))
+    (cl-letf (((symbol-function 'magit-get-current-branch)
+               (lambda ()
+                 (or (magit-submodule-cache--get "branch")
+                     (funcall real-get-branch))))
+              ((symbol-function 'magit-git-string)
+               (lambda (cmd &rest args)
+                 (or (and (equal cmd "describe") (equal args '("--tags"))
+                          (magit-submodule-cache--get "describe"))
+                     (apply real-git-string cmd args)))))
+      (funcall orig-fn section))))
+
 ;;; Setup
 
 ;;;###autoload
@@ -172,7 +209,8 @@ Fall back to ORIG-FN SPEC if no cache entry exists."
   (advice-add 'magit-repolist-column-unpulled-from-pushremote :around #'magit-submodule-cache--around-unpulled-push)
   (advice-add 'magit-repolist-column-unpushed-to-pushremote   :around #'magit-submodule-cache--around-unpushed-push)
   (advice-add 'magit-repolist-column-branches        :around #'magit-submodule-cache--around-branches)
-  (advice-add 'magit-repolist-column-stashes         :around #'magit-submodule-cache--around-stashes))
+  (advice-add 'magit-repolist-column-stashes         :around #'magit-submodule-cache--around-stashes)
+  (advice-add 'magit--insert-modules-overview        :around #'magit-submodule-cache--around-insert-modules-overview))
 
 (provide 'magit-submodule-cache)
 ;;; magit-submodule-cache.el ends here
