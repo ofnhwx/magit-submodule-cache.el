@@ -159,6 +159,7 @@ Fall back to ORIG-FN SPEC if no cache entry exists."
 
 ;;; Setup
 
+;;;###autoload
 (defun magit-submodule-cache-setup ()
   "Enable cache-first advice for the submodule list column functions."
   (unless (executable-find "jq")
