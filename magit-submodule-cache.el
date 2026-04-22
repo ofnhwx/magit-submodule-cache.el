@@ -1,4 +1,5 @@
 ;;; magit-submodule-cache.el --- Parallel cache for magit submodule list -*- lexical-binding: t; -*-
+;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;;; Commentary:
 
