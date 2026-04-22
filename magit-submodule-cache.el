@@ -31,7 +31,7 @@ Key: absolute path string.  Value: hash table parsed from JSON output.")
    "read -r PA PB < <(git rev-list --count --left-right HEAD...@{push} 2>/dev/null || printf '0 0')\n"
    "BR=$(git branch 2>/dev/null | wc -l | tr -d ' ')\n"
    "ST=$(git stash list 2>/dev/null | wc -l | tr -d ' ')\n"
-   "jq -n"
+   "jq -Mn"
    " --arg v \"$V\" --arg b \"$B\""
    " --argjson ua ${UA:-0} --argjson ub ${UB:-0}"
    " --argjson pa ${PA:-0} --argjson pb ${PB:-0}"
@@ -42,7 +42,7 @@ Key: absolute path string.  Value: hash table parsed from JSON output.")
   "Collect data for all submodules in parallel.
 Store results in `magit-submodule-cache--table'."
   (clrhash magit-submodule-cache--table)
-  (let* ((base default-directory)
+  (let* ((base (magit-toplevel))
          (pending (copy-sequence (magit-list-module-paths)))
          (running 0))
     (while (or pending (> running 0))
