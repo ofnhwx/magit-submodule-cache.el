@@ -93,7 +93,8 @@ Store results in `magit-submodule-cache--table'."
                                  (with-current-buffer (process-buffer proc)
                                    (condition-case nil
                                        (puthash path
-                                                (json-parse-string (buffer-string))
+                                                (json-parse-string (buffer-string)
+                                                                   :null-object nil)
                                                 magit-submodule-cache--table)
                                      (error nil))))
                              (kill-buffer (process-buffer proc))
